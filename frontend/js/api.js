@@ -47,6 +47,22 @@ const RcApi = {
   draftJob(body) {
     return this.json('/api/jobs/draft', { method: 'POST', body: JSON.stringify(body) });
   },
+  rebindJob(jobId, pailId) {
+    return this.json(`/api/jobs/${jobId}/rebind`, {
+      method: 'POST', body: JSON.stringify({ pail_id: pailId }),
+    });
+  },
+  reportWrongSource(body) {
+    return this.json('/api/actions/wrong-source', { method: 'POST', body: JSON.stringify(body) });
+  },
+  wrongSources() {
+    return this.json('/api/wrong-source');
+  },
+  promoteWrongSource(recordId, body = {}) {
+    return this.json(`/api/wrong-source/${recordId}/promote`, {
+      method: 'POST', body: JSON.stringify(body),
+    });
+  },
   handbook() { return this.json('/api/handbook'); },
   openCuts() { return this.json('/api/open-cuts'); },
 };

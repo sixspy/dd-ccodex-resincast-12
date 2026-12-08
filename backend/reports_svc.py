@@ -5,6 +5,28 @@ import sqlite3
 from typing import Any
 
 from backend.casting import jobs as job_svc
+from backend.config import JOB_STATUS_RELEASE
+
+
+def _qualified_output(conn: sqlite3.Connection) -> int:
+    """合格产量：状态为合格待出，且不含错绑/未升正影子错源件。"""
+    row = conn.execute(
+        """
+        SELECT COUNT(*) FROM casting_jobs j
+        WHERE j.status = ?
+          AND NOT EXISTS (
+              SELECT 1 FROM wrong_source_records w
+              WHERE w.job_id = j.id AND w.status = '影子错源'
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM resin_pails p
+              WHERE p.id = j.pail_id AND j.pail_id IS NOT NULL
+                AND p.recipe_id <> j.recipe_id
+          )
+        """,
+        (JOB_STATUS_RELEASE,),
+    ).fetchone()
+    return int(row[0])
 
 
 def daily_summary(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -15,10 +37,15 @@ def daily_summary(conn: sqlite3.Connection) -> dict[str, Any]:
     scrap = conn.execute(
         "SELECT COUNT(*) FROM casting_jobs WHERE status IN ('整模报废','影子隔离')"
     ).fetchone()[0]
+    wrong_source_open = conn.execute(
+        "SELECT COUNT(*) FROM wrong_source_records WHERE status = '影子错源'"
+    ).fetchone()[0]
     return {
         "buckets": buckets,
         "trial_jobs": int(trials),
         "scrap_or_shadow": int(scrap),
+        "qualified_output": _qualified_output(conn),
+        "wrong_source_open": int(wrong_source_open),
     }
 
 
@@ -65,9 +92,12 @@ def bay_heatmap(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 def compose_shift_report(conn: sqlite3.Connection) -> dict[str, Any]:
+    from backend.inventory import wrong_source as ws_svc
+
     return {
         "summary": daily_summary(conn),
         "molds": mold_utilization(conn),
         "pails": pail_turnover(conn),
         "bays": bay_heatmap(conn),
+        "wrong_source_records": ws_svc.list_shadow_records(conn),
     }

@@ -11,6 +11,8 @@ createApp({
       tiles: {},
       busyBays: 0,
       lowPails: 0,
+      wrongCount: 0,
+      mismatchCount: 0,
       jobs: [],
       bays: [],
       pails: [],
@@ -44,6 +46,8 @@ createApp({
       this.tiles = m.tiles;
       this.busyBays = m.busy_bays;
       this.lowPails = m.low_pails;
+      this.wrongCount = m.wrong_source_active || 0;
+      this.mismatchCount = m.binding_mismatch || 0;
       const j = await RcApi.jobs();
       this.jobs = j.items;
       const b = await RcApi.bays();
@@ -84,6 +88,39 @@ createApp({
         this.flashErr = true;
       }
     },
+    async onReportWrong(payload) {
+      try {
+        await RcApi.reportWrongSource(payload);
+        this.flash = '影子错源条已登记：正式扣料栏未动，等待改对绑定后原子升正';
+        this.flashErr = false;
+        await this.refresh();
+      } catch (e) {
+        this.flash = e.message;
+        this.flashErr = true;
+      }
+    },
+    async onRebindJob(payload) {
+      try {
+        await RcApi.rebindJob(payload.job_id, payload.pail_id);
+        this.flash = `工单已改绑 ${payload.pail_code || ('料桶#' + payload.pail_id)}：桶贴与配方卡一致`;
+        this.flashErr = false;
+        await this.refresh();
+      } catch (e) {
+        this.flash = e.message;
+        this.flashErr = true;
+      }
+    },
+    async onPromoteShadow(recordId) {
+      try {
+        await RcApi.promoteWrongSource(recordId);
+        this.flash = '影子错源条已原子升正：正式扣料落到改对后的料桶';
+        this.flashErr = false;
+        await this.refresh();
+      } catch (e) {
+        this.flash = e.message;
+        this.flashErr = true;
+      }
+    },
   },
   template: `
     <div class="rc-shell">
@@ -103,8 +140,10 @@ createApp({
         </header>
         <div v-if="flash" :class="['rc-flash', flashErr ? 'err' : 'ok']">{{ flash }}</div>
         <metric-dashboard v-show="tab==='dash'" :tiles="tiles" :busy-bays="busyBays" :low-pails="lowPails"
+          :wrong-count="wrongCount" :mismatch-count="mismatchCount"
           @open-pour="openPour" @open-claim="openClaim" />
-        <jobs-desk v-show="tab==='jobs'" :items="jobs" />
+        <jobs-desk v-show="tab==='jobs'" :items="jobs" :pails="pails"
+          @report-wrong="onReportWrong" @rebind="onRebindJob" @promote="onPromoteShadow" />
         <cure-desk v-show="tab==='cure'" :items="bays" />
         <inventory-desk v-show="tab==='inv'" :items="pails" />
         <qa-desk v-show="tab==='qa'" :items="samples" />

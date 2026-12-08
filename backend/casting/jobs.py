@@ -151,18 +151,30 @@ def create_draft_job(
 
 
 def metrics_buckets(conn: sqlite3.Connection) -> dict[str, int]:
-    """仪表盘 KPI 分桶。"""
+    """仪表盘 KPI 分桶。
+
+    resincast-12：在浇注瓦片不得把错绑工单/未升正影子错源单算进去
+    （桶贴与配方卡不一致的工单、挂着「影子错源」条的工单一律剔除）。
+    """
     mapping = {
         "pouring": JOB_STATUS_POURING,
         "curing": JOB_STATUS_CURING,
         "demold_pending": JOB_STATUS_DEMOLD,
         "release_ready": JOB_STATUS_RELEASE,
     }
+    quarantine_ids = _quarantine_job_ids(conn)
     out: dict[str, int] = {}
     for key, st in mapping.items():
-        n = conn.execute(
-            "SELECT COUNT(*) FROM casting_jobs WHERE status = ?", (st,)
-        ).fetchone()[0]
+        if key == "pouring" and quarantine_ids:
+            marks = ",".join("?" for _ in quarantine_ids)
+            n = conn.execute(
+                f"SELECT COUNT(*) FROM casting_jobs WHERE status = ? AND id NOT IN ({marks})",
+                (st, *sorted(quarantine_ids)),
+            ).fetchone()[0]
+        else:
+            n = conn.execute(
+                "SELECT COUNT(*) FROM casting_jobs WHERE status = ?", (st,)
+            ).fetchone()[0]
         out[key] = int(n)
     out["draft"] = conn.execute(
         "SELECT COUNT(*) FROM casting_jobs WHERE status = ?", (JOB_STATUS_DRAFT,)
@@ -170,7 +182,156 @@ def metrics_buckets(conn: sqlite3.Connection) -> dict[str, int]:
     out["total_active"] = sum(
         out[k] for k in ("pouring", "curing", "demold_pending", "release_ready")
     )
+    out["wrong_source_active"] = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM wrong_source_records WHERE status = '影子错源'"
+        ).fetchone()[0]
+    )
+    out["binding_mismatch"] = len(_mismatch_job_ids(conn))
     return out
+
+
+def _mismatch_job_ids(conn: sqlite3.Connection) -> set[int]:
+    return {
+        int(r[0])
+        for r in conn.execute(
+            """
+            SELECT j.id FROM casting_jobs j
+            JOIN resin_pails p ON p.id = j.pail_id
+            WHERE j.pail_id IS NOT NULL AND p.recipe_id <> j.recipe_id
+            """
+        ).fetchall()
+    }
+
+
+def _quarantine_job_ids(conn: sqlite3.Connection) -> set[int]:
+    """错绑 + 未升正影子条涉及的工单（指标台/报表剔除口径）。"""
+    ids = _mismatch_job_ids(conn)
+    ids |= {
+        int(r[0])
+        for r in conn.execute(
+            "SELECT DISTINCT job_id FROM wrong_source_records WHERE status = '影子错源'"
+        ).fetchall()
+    }
+    return ids
+
+
+def reconcile_job(conn: sqlite3.Connection, job_id: int) -> dict[str, Any]:
+    """工单页对账口径：正式扣料 vs 影子错源严格分开，影子绝不标成扣料已完成。"""
+    job = _job_row(conn, job_id)
+    pail_recipe_id = None
+    pail_code = job.get("pail_code")
+    batch_lot = None
+    label_recipe_code = None
+    if job.get("pail_id"):
+        prow = conn.execute(
+            """
+            SELECT p.recipe_id, p.batch_lot, r.recipe_code, r.resin_type
+            FROM resin_pails p JOIN resin_recipes r ON r.id = p.recipe_id
+            WHERE p.id = ?
+            """,
+            (job["pail_id"],),
+        ).fetchone()
+        if prow:
+            pail_recipe_id = int(prow["recipe_id"])
+            batch_lot = prow["batch_lot"]
+            label_recipe_code = prow["recipe_code"]
+    binding_mismatch = bool(
+        job.get("pail_id") and pail_recipe_id is not None and pail_recipe_id != int(job["recipe_id"])
+    )
+
+    agg = conn.execute(
+        "SELECT COALESCE(SUM(kg), 0) AS kg, COUNT(*) AS n FROM pail_deductions WHERE job_id = ?",
+        (job_id,),
+    ).fetchone()
+    official_kg = round(float(agg["kg"] or 0.0), 3)
+    official_lines = [
+        row_to_dict(r)
+        for r in conn.execute(
+            "SELECT * FROM pail_deductions WHERE job_id = ? ORDER BY id", (job_id,)
+        ).fetchall()
+    ]
+
+    shadow_row = conn.execute(
+        """
+        SELECT w.*, p.pail_code, pr.recipe_code AS pail_recipe_code,
+               rr.recipe_code AS job_recipe_code
+        FROM wrong_source_records w
+        JOIN resin_pails p ON p.id = w.pail_id
+        JOIN resin_recipes pr ON pr.id = w.pail_recipe_id
+        JOIN resin_recipes rr ON rr.id = w.recipe_id
+        WHERE w.job_id = ? AND w.status = '影子错源'
+        ORDER BY w.id DESC LIMIT 1
+        """,
+        (job_id,),
+    ).fetchone()
+    shadow = row_to_dict(shadow_row) if shadow_row else None
+
+    if shadow is not None:
+        deduction_status = "影子错源·未升正"
+    elif official_kg > 0:
+        deduction_status = "正式扣料已完成"
+    elif float(job.get("pour_weight_g") or 0) > 0:
+        deduction_status = "已称重·扣料未入正式账"
+    else:
+        deduction_status = "未扣料"
+
+    return {
+        "job_id": job_id,
+        "job_code": job["job_code"],
+        "status": job["status"],
+        "recipe_id": int(job["recipe_id"]),
+        "recipe_code": job.get("recipe_code"),
+        "pail_id": job.get("pail_id"),
+        "pail_code": pail_code,
+        "batch_lot": batch_lot,
+        "label_recipe_code": label_recipe_code,
+        "binding_mismatch": binding_mismatch,
+        "official_deducted": official_kg > 0,
+        "official_kg": official_kg,
+        "official_line_count": int(agg["n"] or 0),
+        "official_lines": official_lines,
+        "shadow": shadow,
+        "wrong_source_active": shadow is not None,
+        "deduction_status": deduction_status,
+    }
+
+
+def rebind_job_pail(
+    conn: sqlite3.Connection, *, job_id: int, pail_id: int, operator: str
+) -> dict[str, Any]:
+    """改对绑定：把工单改绑到桶贴配方与工单配方卡一致的料桶（乙写法升正前置）。"""
+    job = _job_row(conn, job_id)
+    pail = conn.execute(
+        """
+        SELECT p.*, r.recipe_code, r.resin_type
+        FROM resin_pails p JOIN resin_recipes r ON r.id = p.recipe_id
+        WHERE p.id = ?
+        """,
+        (pail_id,),
+    ).fetchone()
+    if not pail:
+        raise RuleError("料桶不存在")
+    if int(pail["recipe_id"]) != int(job["recipe_id"]):
+        raise RuleError(
+            "改绑被拒：目标桶桶贴配方与工单配方卡仍不一致——"
+            f"桶 {pail['pail_code']} 是 {pail['recipe_code']}，工单 {job['job_code']} 要 "
+            f"{job['recipe_code']}"
+        )
+    now = utc_now()
+    conn.execute(
+        "UPDATE casting_jobs SET pail_id = ?, updated_at = ?, operator = ? WHERE id = ?",
+        (pail_id, now, operator, job_id),
+    )
+    append_timeline(
+        conn,
+        job_id,
+        "改对绑定",
+        f"工单改绑 {pail['pail_code']}（桶贴 {pail['recipe_code']}，批次 {pail['batch_lot']}），"
+        "桶贴与配方卡一致",
+    )
+    conn.commit()
+    return get_job(conn, job_id)
 
 
 def mark_demold_checked(conn: sqlite3.Connection, job_id: int, operator: str) -> dict[str, Any]:

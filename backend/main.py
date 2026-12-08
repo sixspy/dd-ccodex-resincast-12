@@ -17,6 +17,7 @@ from backend.cure import bays as bay_svc
 from backend.cure import telemetry as cure_telemetry
 from backend.db import bootstrap
 from backend.inventory import pails as pail_svc
+from backend.inventory import wrong_source as ws_svc
 from backend.portal import auth
 from backend.qa import hardness as qa_svc
 from backend.rules import RuleError
@@ -139,6 +140,8 @@ def api_metrics_summary(
         "buckets": buckets,
         "busy_bays": busy_bays,
         "low_pails": low_pails,
+        "wrong_source_active": buckets.get("wrong_source_active", 0),
+        "binding_mismatch": buckets.get("binding_mismatch", 0),
     }
 
 
@@ -149,7 +152,10 @@ def api_jobs(
     x_token: str | None = Header(None),
 ):
     _user(authorization, x_token)
-    items = job_svc.list_jobs(conn(), status=status)
+    c = conn()
+    items = job_svc.list_jobs(c, status=status)
+    for item in items:
+        item["reconciliation"] = job_svc.reconcile_job(c, int(item["id"]))
     return {"ok": True, "items": items}
 
 
@@ -160,9 +166,29 @@ def api_job_detail(
     x_token: str | None = Header(None),
 ):
     _user(authorization, x_token)
-    job = job_svc.get_job(conn(), job_id)
-    tl = job_svc.timeline(conn(), job_id)
+    c = conn()
+    job = job_svc.get_job(c, job_id)
+    job["reconciliation"] = job_svc.reconcile_job(c, job_id)
+    tl = job_svc.timeline(c, job_id)
     return {"ok": True, "job": job, "timeline": tl}
+
+
+class RebindBody(BaseModel):
+    pail_id: int
+
+
+@app.post("/api/jobs/{job_id}/rebind")
+def api_job_rebind(
+    job_id: int,
+    body: RebindBody,
+    authorization: str | None = Header(None),
+    x_token: str | None = Header(None),
+):
+    user = _user(authorization, x_token, write=True)
+    job = job_svc.rebind_job_pail(
+        conn(), job_id=job_id, pail_id=body.pail_id, operator=user["username"]
+    )
+    return {"ok": True, "job": job}
 
 
 class DraftJobBody(BaseModel):
@@ -264,6 +290,63 @@ def api_pour_weight(
         same_pen=body.same_pen,
     )
     return {"ok": True, "job": job}
+
+
+class WrongSourceBody(BaseModel):
+    job_id: int
+    amount_g: float = 0.0
+    evidence: str = ""
+    pail_id: int | None = None
+
+
+@app.post("/api/actions/wrong-source")
+def api_report_wrong_source(
+    body: WrongSourceBody,
+    authorization: str | None = Header(None),
+    x_token: str | None = Header(None),
+):
+    """乙写法：把错绑出料登记为影子错源条（不动正式扣料栏）。"""
+    user = _user(authorization, x_token, write=True)
+    record = ws_svc.create_shadow_record(
+        conn(),
+        job_id=body.job_id,
+        amount_g=body.amount_g,
+        evidence=body.evidence,
+        operator=user["username"],
+        pail_id=body.pail_id,
+    )
+    return {"ok": True, "record": record}
+
+
+@app.get("/api/wrong-source")
+def api_wrong_source_list(
+    status: str | None = None,
+    job_id: int | None = None,
+    authorization: str | None = Header(None),
+    x_token: str | None = Header(None),
+):
+    _user(authorization, x_token)
+    return {"ok": True, "items": ws_svc.list_shadow_records(conn(), status=status, job_id=job_id)}
+
+
+class PromoteWrongSourceBody(BaseModel):
+    corrected_pail_id: int | None = None
+
+
+@app.post("/api/wrong-source/{record_id}/promote")
+def api_promote_wrong_source(
+    record_id: int,
+    body: PromoteWrongSourceBody | None = None,
+    authorization: str | None = Header(None),
+    x_token: str | None = Header(None),
+):
+    """桶与配方改对后，影子错源条原子升正为正式扣料。"""
+    user = _user(authorization, x_token, write=True)
+    corrected = body.corrected_pail_id if body else None
+    record = ws_svc.promote_shadow(
+        conn(), record_id=record_id, operator=user["username"], corrected_pail_id=corrected
+    )
+    return {"ok": True, "record": record}
 
 
 class CureBody(BaseModel):

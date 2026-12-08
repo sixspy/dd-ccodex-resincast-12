@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -130,9 +131,47 @@ CREATE TABLE IF NOT EXISTS job_timeline (
   at TEXT NOT NULL
 );
 
+-- resincast-12：料桶正式扣料台账（甲写法的「扣料正式行」，一笔扣减一行）
+CREATE TABLE IF NOT EXISTS pail_deductions (
+  id INTEGER PRIMARY KEY,
+  job_id INTEGER REFERENCES casting_jobs(id),
+  pail_id INTEGER NOT NULL REFERENCES resin_pails(id),
+  recipe_id INTEGER NOT NULL REFERENCES resin_recipes(id),
+  kg REAL NOT NULL,
+  kind TEXT NOT NULL DEFAULT '正式扣料',
+  ref_type TEXT DEFAULT '',
+  ref_id INTEGER,
+  created_at TEXT NOT NULL,
+  operator TEXT DEFAULT ''
+);
+
+-- resincast-12：错绑出料的影子错源条（乙写法；升正前不碰正式扣料栏）
+CREATE TABLE IF NOT EXISTS wrong_source_records (
+  id INTEGER PRIMARY KEY,
+  record_code TEXT NOT NULL UNIQUE,
+  job_id INTEGER NOT NULL REFERENCES casting_jobs(id),
+  pail_id INTEGER NOT NULL REFERENCES resin_pails(id),
+  recipe_id INTEGER NOT NULL REFERENCES resin_recipes(id),
+  pail_recipe_id INTEGER NOT NULL REFERENCES resin_recipes(id),
+  batch_lot TEXT NOT NULL,
+  amount_g REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT '影子错源',
+  evidence TEXT DEFAULT '',
+  promoted_pail_id INTEGER REFERENCES resin_pails(id),
+  promoted_at TEXT DEFAULT '',
+  resolved_at TEXT DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  operator TEXT DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON casting_jobs(status);
 CREATE INDEX IF NOT EXISTS idx_claims_active ON mold_claims(mold_id, active);
 CREATE INDEX IF NOT EXISTS idx_bays_status ON cure_bays(status);
+CREATE INDEX IF NOT EXISTS idx_deduct_pail ON pail_deductions(pail_id);
+CREATE INDEX IF NOT EXISTS idx_deduct_job ON pail_deductions(job_id);
+CREATE INDEX IF NOT EXISTS idx_wrong_source_job ON wrong_source_records(job_id);
+CREATE INDEX IF NOT EXISTS idx_wrong_source_status ON wrong_source_records(status);
 """
 
 
@@ -146,7 +185,28 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(str(p), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    # 并发对打时写锁等待，避免立刻抛 database is locked；配合 BEGIN IMMEDIATE 串行化
+    conn.execute("PRAGMA busy_timeout = 8000")
     return conn
+
+
+@contextmanager
+def immediate_transaction(conn: sqlite3.Connection):
+    """以 BEGIN IMMEDIATE 开启写事务：进入即取保留写锁，同桶并发扣减被串行化。
+
+    块内任一异常 → ROLLBACK（整笔取消，正式行零改）；正常结束 → COMMIT。
+    若连接已处于隐式事务中，则复用该事务并由本上下文负责提交/回滚。
+    """
+    conn.execute("PRAGMA busy_timeout = 8000")
+    started_here = not bool(conn.in_transaction)
+    if started_here:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def init_schema(conn: sqlite3.Connection) -> None:

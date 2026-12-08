@@ -3,6 +3,50 @@ from __future__ import annotations
 
 from typing import Any
 
+MNEMONIC_SECTION_ID = "pickup-mnemonic-resincast-12"
+
+# resincast-12 领料口诀：桶贴批次 ↔ 配方卡的唯一正确映射。
+# 口诀不得把聚氨酯桶说成环氧；桶贴与配方卡对不上时龙头关闭、整笔取消。
+PICKUP_MNEMONIC: dict[str, Any] = {
+    "section_id": MNEMONIC_SECTION_ID,
+    "title": "领料口诀 · 桶贴对配方（resincast-12）",
+    "rule": "桶贴先行、对卡再领；桶贴与配方卡一致才准开龙头，对不上整笔取消、模腔不得进料。",
+    "mappings": [
+        {
+            "pail_code": "PAIL-A01",
+            "batch_lot": "L2025-1101",
+            "location": "A区-架1",
+            "resin_type": "聚氨酯浇材",
+            "recipe_code": "PU-320",
+            "use_for": "叶轮系列聚氨酯工单（如 MOLD-A-01 双叶面叶轮）",
+        },
+        {
+            "pail_code": "PAIL-B02",
+            "batch_lot": "L2025-1108",
+            "location": "B区-架2",
+            "resin_type": "环氧树脂",
+            "recipe_code": "EP-110",
+            "use_for": "阀体厚壁环氧工单（如 MOLD-B-02 三通阀体）",
+        },
+        {
+            "pail_code": "PAIL-C03",
+            "batch_lot": "L2025-1110",
+            "location": "C区-脱气柜",
+            "resin_type": "透明浇材",
+            "recipe_code": "CLR-09",
+            "use_for": "罩壳透明件工单（如 MOLD-C-03 上盖罩壳）",
+        },
+    ],
+    "body": (
+        "领料口诀（resincast-12）：一看桶肩桶贴，二对工单配方卡，三开龙头。"
+        "PAIL-A01（批次 L2025-1101，A区-架1）桶贴是聚氨酯浇材 PU-320，"
+        "只跟聚氨酯叶轮配方工单；PAIL-B02（批次 L2025-1108，B区-架2）桶贴是环氧树脂 EP-110，"
+        "专供阀体厚壁环氧工单；PAIL-C03（批次 L2025-1110）是透明浇材 CLR-09。"
+        "桶贴与配方卡对不上时，该桶龙头保持关闭、扣料整笔取消，模腔不得进料；"
+        "错绑出料先落影子错源条，改对绑定后才准原子升正。"
+    ),
+}
+
 MOLD_SERIES: list[dict[str, Any]] = [
     {
         "series": "RC-A",
@@ -42,7 +86,14 @@ RESIN_NOTE_BLOCKS: list[str] = [
 
 
 def handbook_sections() -> list[dict[str, str]]:
-    sections: list[dict[str, str]] = []
+    sections: list[dict[str, str]] = [
+        {
+            "id": PICKUP_MNEMONIC["section_id"],
+            "title": PICKUP_MNEMONIC["title"],
+            "body": PICKUP_MNEMONIC["body"],
+            "kind": "mnemonic",
+        }
+    ]
     for i, block in enumerate(RESIN_NOTE_BLOCKS, start=1):
         sections.append({"id": f"note-{i:02d}", "title": f"浇铸须知 {i}", "body": block})
     for spec in MOLD_SERIES:

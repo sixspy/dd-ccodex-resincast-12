@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from typing import Any
 
 from backend.casting import jobs as job_svc
@@ -14,10 +15,15 @@ from backend.config import (
     JOB_STATUS_SHADOW,
 )
 from backend.cure import bays as bay_svc
-from backend.db import utc_now
+from backend.db import immediate_transaction, utc_now
 from backend.inventory import pails as pail_svc
 from backend.rules import RuleError, require_non_empty, require_positive
 from backend import validators as vld
+
+# 扣料写口进程内串行锁：FastAPI 同步端点跑在 threadpool，而应用层共用一个
+# sqlite 连接；该锁保证同一扣料事务块在进程内不交叉。跨进程/多连接的并发
+# 安全仍由事务内 BEGIN IMMEDIATE 写锁 + busy_timeout 兜底（见 rc_f12_lot_race）。
+_POUR_TX_LOCK = threading.Lock()
 
 
 def claim_mold(
@@ -115,6 +121,14 @@ def start_pour(
         raise RuleError("须先占模具再开浇注")
     if not clamp_ok or not int(mold["clamp_sensor_ok"]):
         raise RuleError("模具未合模到位禁开浇注")
+    # resincast-12：开浇注即校验桶贴-配方一致；错绑时模腔不得进料
+    if job.get("pail_id"):
+        pail_svc.assert_label_matches_recipe(
+            conn,
+            int(job["pail_id"]),
+            int(job["recipe_id"]),
+            job_code=job["job_code"],
+        )
     now = utc_now()
     conn.execute(
         """
@@ -151,20 +165,54 @@ def record_pour_weight(
             raise RuleError("浇注重量与余料回称须同笔对齐")
     if int(job["archived"]):
         raise RuleError("浇注归档后禁改配比点")
-    now = utc_now()
-    conn.execute(
-        """
-        UPDATE casting_jobs
-        SET pour_weight_g = ?, return_weight_g = ?, updated_at = ?, operator = ?
-        WHERE id = ?
-        """,
-        (pw, rw, now, operator, job_id),
-    )
-    if job.get("pail_id"):
-        used_kg = pw / 1000.0
-        pail_svc.deduct_remain(conn, int(job["pail_id"]), used_kg, operator)
-    job_svc.append_timeline(conn, job_id, "称重", f"浇注 {pw}g 回称 {rw}g")
-    conn.commit()
+
+    used_kg = pw / 1000.0
+    pail_id = job.get("pail_id")
+
+    # 甲写法主事务：桶贴-配方一致校验、浇注重量落账、料桶正式扣减、时间线
+    # 全部在同一个 BEGIN IMMEDIATE 事务内；任一门禁失败整笔回滚——
+    # 错绑时扣料正式行零改、料桶正式余量不动、工单重量不落地。
+    # _POUR_TX_LOCK 串行化本进程内共用连接上的写事务（HTTP 双路对打场景）。
+    with _POUR_TX_LOCK, immediate_transaction(conn):
+        if pail_id:
+            pail_svc.assert_label_matches_recipe(
+                conn,
+                int(pail_id),
+                int(job["recipe_id"]),
+                job_code=job["job_code"],
+            )
+            # 流痕双色交界仍在（已有未升正影子错源条）时，动作写口不得补记正常消耗
+            from backend.inventory import wrong_source as ws_svc
+
+            if ws_svc.has_open_shadow(conn, job_id):
+                raise RuleError(
+                    "该工单仍挂着未升正的影子错源条（浇口双色交界/流痕异常未处置），"
+                    "动作写口不得补记一笔正常消耗；请先整模报废/影子隔离或改对绑定后原子升正"
+                )
+        now = utc_now()
+        conn.execute(
+            """
+            UPDATE casting_jobs
+            SET pour_weight_g = ?, return_weight_g = ?, updated_at = ?, operator = ?
+            WHERE id = ?
+            """,
+            (pw, rw, now, operator, job_id),
+        )
+        if pail_id:
+            pail_svc.apply_official_deduction(
+                conn,
+                job_id=job_id,
+                pail_id=int(pail_id),
+                recipe_id=int(job["recipe_id"]),
+                used_kg=used_kg,
+                operator=operator,
+            )
+        job_svc.append_timeline(
+            conn,
+            job_id,
+            "称重",
+            f"浇注 {pw}g 回称 {rw}g；正式扣料 {round(used_kg, 3)}kg",
+        )
     return job_svc.get_job(conn, job_id)
 
 
@@ -222,15 +270,22 @@ def handle_wrong_pour(
         raise RuleError("须选择整模报废或影子隔离")
     now = utc_now()
     st = JOB_STATUS_SCRAP if mode == "scrap" else JOB_STATUS_SHADOW
+    # 保留既有错源备注（桶贴/批次/交界证据），处置结论只追加，不得改写成正常浇注
+    old_note = (job.get("note") or "").strip()
+    disposition = f"错浇处置:{mode}@{now[:16]}"
+    if "错浇处置:" in old_note:
+        note = old_note
+    else:
+        note = f"{old_note} | {disposition}" if old_note else disposition
     conn.execute(
         """
         UPDATE casting_jobs SET status = ?, updated_at = ?, operator = ?, note = ?
         WHERE id = ?
         """,
-        (st, now, operator, f"错浇处置:{mode}", job_id),
+        (st, now, operator, note, job_id),
     )
     release_mold_claim(conn, job_id, operator)
-    job_svc.append_timeline(conn, job_id, "错浇", st)
+    job_svc.append_timeline(conn, job_id, "错浇", f"{st}（{disposition}）；错源备注保留")
     conn.commit()
     return job_svc.get_job(conn, job_id)
 
